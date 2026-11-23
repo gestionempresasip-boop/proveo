@@ -4,7 +4,7 @@ import { useState, useTransition, useMemo, useEffect } from 'react'
 import Link from 'next/link'
 import { updateOrderStatus, generateDeliveryNote, deleteOrder, restoreOrder, rectifyOrderItem, cancelOrderItem, setItemPrepared, setItemLot, setItemWeight, setItemBoxExactUnits, reopenOrder } from '@/app/actions/orders'
 import type { OrderStatus } from '@/app/actions/orders'
-import { unitLabel } from '@/lib/units'
+import { unitLabel, toKg } from '@/lib/units'
 import { getOrdersSince, getTrashOrders } from '@/app/actions/ordersList'
 import { OrderChat } from '@/components/orders/OrderChat'
 import { Pager, PagerTop, usePaged } from '@/components/ui/Pager'
@@ -75,6 +75,19 @@ type Restaurant = { id: string; name: string }
 
 // ── Línea de pedido rectificable ──────────────────────────────────────────────
 
+// «4 barqueta 2 kg»: la cantidad en grande y el peso del envase (2 kg) en negrita y subrayado
+function QtyLabel({ qty, unit, className }: { qty: number | string; unit: string; className?: string }) {
+  const label = unitLabel(unit)
+  const m = label.match(/^(.*?)([0-9][0-9/.,]*[ ]?(?:kg|g|l|ml))$/)
+  return (
+    <span className={className}>
+      {qty} {m ? <>{m[1]}<b className="font-extrabold underline underline-offset-4 decoration-2">{m[2]}</b></> : label}
+    </span>
+  )
+}
+
+function isCajonRow(item: OrderItem) { return item.order_mode === 'cajon' }
+
 function ItemRow({
   item, onRectified, onCanceled, onPreparedChange, onLotChange, onWeightChange, onBoxExactUnitsChange,
 }: {
@@ -132,9 +145,9 @@ function ItemRow({
   // Peso real de la línea (ej: "3 ud" pedidas, pero pesan 2,4 kg en total) —
   // opcional, para productos que se piden por unidad pero se facturan/anotan
   // también por peso real servido.
-  async function saveWeight() {
+  async function saveWeight(raw: string = weight) {
     const previousNum = item.actual_weight ?? null
-    const parsed = weight.trim() === '' ? null : parseFloat(weight.replace(',', '.'))
+    const parsed = raw.trim() === '' ? null : parseFloat(raw.replace(',', '.'))
     const next = parsed != null && !isNaN(parsed) ? parsed : null
     if (next === previousNum) return
     onWeightChange(item.id, next)
@@ -147,6 +160,16 @@ function ItemRow({
       setTimeout(() => setSyncError(null), 3000)
     }
   }
+
+  // Botones − / +: suben o bajan el peso real de 100 en 100 g y lo guardan al momento
+  function nudgeWeight(delta: number) {
+    const cur = parseFloat(weight.replace(',', '.'))
+    const next = Math.max(0, Math.round(((isNaN(cur) ? 0 : cur) + delta) * 1000) / 1000)
+    setWeight(String(next))
+    saveWeight(String(next))
+  }
+  // Peso que correspondería a lo pedido (4 barquetas de 2 kg = 8 kg); null si la unidad no tiene peso fijo
+  const orderedKg = isCajonRow(item) ? null : toKg(item.unit, Number(item.rectified_quantity ?? item.quantity))
 
   async function saveBoxExactUnits() {
     const parsed = parseInt(boxExact.trim(), 10)
@@ -248,7 +271,7 @@ function ItemRow({
   }
 
   return (
-    <div className={`rounded-xl px-3 py-2 text-xs space-y-1.5 ${isRectified ? 'bg-amber-50 border border-amber-200' : item.prepared ? 'bg-green-50 border border-green-200' : 'bg-gray-50'}`}>
+    <div className={`rounded-xl px-3 py-2 text-xs space-y-1.5 pointer-coarse:px-4 pointer-coarse:py-3.5 pointer-coarse:text-base pointer-coarse:space-y-3 ${isRectified ? 'bg-amber-50 border border-amber-200' : item.prepared ? 'bg-green-50 border border-green-200' : 'bg-gray-50'}`}>
       <div className="flex items-center justify-between gap-2">
         <label className="flex items-center gap-2 min-w-0 cursor-pointer">
           <input
@@ -256,9 +279,9 @@ function ItemRow({
             checked={!!item.prepared}
             onChange={togglePrepared}
             title="Listo / cargado en la furgoneta"
-            className="accent-green-600 shrink-0 w-4 h-4"
+            className="accent-green-600 shrink-0 w-4 h-4 pointer-coarse:w-8 pointer-coarse:h-8"
           />
-          <span className={`font-medium truncate ${item.prepared ? 'text-green-700' : 'text-black'}`}>
+          <span className={`font-medium truncate pointer-coarse:text-lg ${item.prepared ? 'text-green-700' : 'text-black'}`}>
             {item.products?.name ?? '—'}
           </span>
         </label>
@@ -273,23 +296,23 @@ function ItemRow({
               }
             </span>
           ) : isRectified ? (
-            <span className="text-amber-700">
-              <span className="line-through text-gray-600">{item.quantity}</span> → <span className="font-semibold">{item.rectified_quantity} {unitLabel(item.unit)}</span>
+            <span className="text-amber-700 text-base whitespace-nowrap">
+              <span className="line-through text-gray-600">{item.quantity}</span> → <QtyLabel qty={item.rectified_quantity ?? ''} unit={item.unit} className="font-semibold" />
             </span>
           ) : (
-            <span className="text-gray-700">{item.quantity} {unitLabel(item.unit)}</span>
+            <QtyLabel qty={item.quantity} unit={item.unit} className="text-base pointer-coarse:text-xl font-semibold text-black whitespace-nowrap" />
           )}
           <button
             onClick={() => setEditing(true)}
             title={isCajon ? 'Cancelar producto' : 'Rectificar cantidad'}
-            className={`p-1 rounded ${isCajon ? 'text-gray-600 hover:text-red-600 hover:bg-red-50' : 'text-gray-600 hover:text-amber-600 hover:bg-amber-50'}`}
+            className={`p-1 pointer-coarse:p-3 rounded ${isCajon ? 'text-gray-600 hover:text-red-600 hover:bg-red-50' : 'text-gray-600 hover:text-amber-600 hover:bg-amber-50'}`}
           >
-            {isCajon ? <Ban className="w-3 h-3" /> : <Pencil className="w-3 h-3" />}
+            {isCajon ? <Ban className="w-3 h-3 pointer-coarse:w-5 pointer-coarse:h-5" /> : <Pencil className="w-3 h-3 pointer-coarse:w-5 pointer-coarse:h-5" />}
           </button>
         </div>
       </div>
-      <div className="flex items-center gap-1.5 pl-6">
-        <span className="text-gray-600 shrink-0">Lote:</span>
+      <div className="flex items-center gap-1.5 pl-6 pointer-coarse:pl-0 pointer-coarse:gap-3">
+        <span className="text-gray-600 shrink-0 pointer-coarse:w-24">Lote:</span>
         <input
           type="text"
           value={lot}
@@ -297,22 +320,34 @@ function ItemRow({
           onBlur={saveLot}
           onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }}
           placeholder="Sin especificar"
-          className="flex-1 min-w-0 bg-white border border-gray-200 rounded-lg px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-[#1E2B28] placeholder-gray-500"
+          className="flex-1 min-w-0 bg-white border border-gray-200 rounded-lg px-2 py-1 text-xs pointer-coarse:h-14 pointer-coarse:px-4 pointer-coarse:text-lg pointer-coarse:rounded-xl focus:outline-none focus:ring-2 focus:ring-[#1E2B28] placeholder-gray-500"
         />
       </div>
-      <div className="flex items-center gap-1.5 pl-6">
-        <span className="text-gray-600 shrink-0">Peso real:</span>
+      <div className="flex items-center gap-1.5 pl-6 pointer-coarse:pl-0 pointer-coarse:gap-3">
+        <span className="text-gray-600 shrink-0 pointer-coarse:w-24">Peso real:</span>
+        <button type="button" onClick={() => nudgeWeight(-0.1)} aria-label="Quitar 100 gramos"
+          className="hidden pointer-coarse:flex shrink-0 w-14 h-14 items-center justify-center rounded-xl border border-gray-300 bg-white text-2xl font-semibold text-black active:bg-gray-100">−</button>
         <input
-          type="number" step="0.001" min="0"
+          type="number" step="0.001" min="0" inputMode="decimal"
           value={weight}
           onChange={e => setWeight(e.target.value)}
-          onBlur={saveWeight}
+          onBlur={() => saveWeight()}
           onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }}
           placeholder="Si pesa distinto a lo pedido"
-          className="flex-1 min-w-0 bg-white border border-gray-200 rounded-lg px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-[#1E2B28] placeholder-gray-500"
+          className="flex-1 min-w-0 bg-white border border-gray-200 rounded-lg px-2 py-1 text-xs pointer-coarse:h-14 pointer-coarse:px-4 pointer-coarse:text-lg pointer-coarse:text-center pointer-coarse:rounded-xl focus:outline-none focus:ring-2 focus:ring-[#1E2B28] placeholder-gray-500"
         />
-        <span className="text-gray-600 shrink-0">kg</span>
+        <button type="button" onClick={() => nudgeWeight(0.1)} aria-label="Añadir 100 gramos"
+          className="hidden pointer-coarse:flex shrink-0 w-14 h-14 items-center justify-center rounded-xl border border-gray-300 bg-white text-2xl font-semibold text-black active:bg-gray-100">+</button>
+        <span className="text-gray-600 shrink-0 pointer-coarse:text-lg">kg</span>
       </div>
+      {orderedKg != null && orderedKg > 0 && weight.replace(',', '.') !== String(orderedKg) && (
+        <div className="hidden pointer-coarse:flex pl-[6.75rem]">
+          <button type="button" onClick={() => { setWeight(String(orderedKg)); saveWeight(String(orderedKg)) }}
+            className="h-12 px-5 rounded-full border border-gray-300 bg-white text-base font-medium text-black active:bg-gray-100">
+            Igual que lo pedido ({String(Math.round(orderedKg * 1000) / 1000).replace('.', ',')} kg)
+          </button>
+        </div>
+      )}
       {isCajon && (
         <div className="flex items-center gap-1.5 pl-6 bg-blue-50 rounded-lg py-1.5 px-2 -mx-0 mt-0.5">
           <span className="text-blue-800 shrink-0 text-[11px] font-medium">
@@ -658,7 +693,7 @@ function OrderCard({
       {/* Expanded: items + actions */}
       {expanded && (
         <div className="px-4 pb-4 border-t border-gray-50">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 mt-3">
+          <div className="grid grid-cols-1 sm:pointer-fine:grid-cols-2 gap-1.5 pointer-coarse:gap-3 mt-3">
             {order.order_items.map(item => (
               <ItemRow
                 key={item.id}
