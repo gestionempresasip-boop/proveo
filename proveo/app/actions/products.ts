@@ -70,14 +70,35 @@ export async function createProduct(formData: FormData) {
   }).select().single()
 
   if (error) throw new Error(error.message)
+  let warning: string | null = null
   if (product) {
     await syncProductCategories(sb, product.id, category_ids)
     // Sin esta fila, el catálogo trata al producto como "sin límite de
     // stock" (en vez de "0 en stock") y deja pedirlo antes de que la nave
     // lo reponga. Arranca siempre en 0 hasta que se indique stock real.
     await sb.from('nave_inventory').insert({ product_id: product.id, current_stock: 0, min_stock: 0 })
+    const tanda = readTandaFields(formData)
+    if (tanda && Object.values(tanda).some(v => v != null)) {
+      // El producto ya está creado: si falla la tanda se avisa sin lanzar error, para que no lo creen dos veces
+      try { await saveInternalNotes(sb, product.id, '', tanda) }
+      catch { warning = 'El producto se ha creado, pero no se ha guardado la tanda. Ábrelo desde la lista y vuelve a escribirla.' }
+    }
   }
   revalidatePath('/admin/productos')
+  return { warning }
+}
+
+// Datos de la tanda que trae el formulario: cada campo solo llega si existe su columna en la base de datos
+function readTandaFields(formData: FormData): Record<string, unknown> | null {
+  if (!formData.has('batch_units') && !formData.has('labor_hours')) return null
+  const tanda: Record<string, unknown> = { batch_units: positiveOrNull(formData.get('batch_units')), labor_hours: positiveOrNull(formData.get('labor_hours')) }
+  // Coste total de la tanda
+  if (formData.has('batch_cost')) tanda.batch_cost = positiveOrNull(formData.get('batch_cost'))
+  // Coste del envase por unidad (bolsa, barqueta…)
+  if (formData.has('packaging_cost')) tanda.packaging_cost = positiveOrNull(formData.get('packaging_cost'))
+  // Ingredientes y envasado
+  if (formData.has('batch_detail')) tanda.batch_detail = parseBatchDetail(formData.get('batch_detail'))
+  return tanda
 }
 
 // Notas internas (solo nave): viven en su propia tabla con RLS para que ningún restaurante pueda leerlas.
@@ -168,16 +189,7 @@ export async function updateProduct(productId: string, formData: FormData) {
   if (error) throw new Error(error.message)
   await syncProductCategories(sb, productId, category_ids)
   if (formData.has('internal_notes')) {
-    const labor: Record<string, unknown> | null = formData.has('batch_units') || formData.has('labor_hours')
-      ? { batch_units: positiveOrNull(formData.get('batch_units')), labor_hours: positiveOrNull(formData.get('labor_hours')) }
-      : null
-    // Coste total de la tanda: solo se envía si existe la columna (el formulario no trae el campo si falta el SQL)
-    if (labor && formData.has('batch_cost')) labor.batch_cost = positiveOrNull(formData.get('batch_cost'))
-    // Coste del envase por unidad (bolsa, barqueta…): solo se envía si existe la columna
-    if (labor && formData.has('packaging_cost')) labor.packaging_cost = positiveOrNull(formData.get('packaging_cost'))
-    // Ingredientes y envasado: solo se envía si existe la columna
-    if (labor && formData.has('batch_detail')) labor.batch_detail = parseBatchDetail(formData.get('batch_detail'))
-    await saveInternalNotes(sb, productId, String(formData.get('internal_notes') ?? ''), labor)
+    await saveInternalNotes(sb, productId, String(formData.get('internal_notes') ?? ''), readTandaFields(formData))
   }
   revalidatePath('/admin/productos')
 }

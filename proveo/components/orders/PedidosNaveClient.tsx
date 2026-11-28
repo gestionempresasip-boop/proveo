@@ -161,15 +161,19 @@ function ItemRow({
     }
   }
 
-  // Botones − / +: suben o bajan el peso real de 100 en 100 g y lo guardan al momento
-  function nudgeWeight(delta: number) {
-    const cur = parseFloat(weight.replace(',', '.'))
-    const next = Math.max(0, Math.round(((isNaN(cur) ? 0 : cur) + delta) * 1000) / 1000)
-    setWeight(String(next))
-    saveWeight(String(next))
-  }
   // Peso que correspondería a lo pedido (4 barquetas de 2 kg = 8 kg); null si la unidad no tiene peso fijo
   const orderedKg = isCajonRow(item) ? null : toKg(item.unit, Number(item.rectified_quantity ?? item.quantity))
+  // Botones − / +: suben o bajan el peso real de 100 en 100 g y lo guardan al momento.
+  // Con el campo vacío parten del peso pedido (si se conoce). Nunca guardan un 0: al llegar a 0 se borra el peso.
+  function nudgeWeight(delta: number) {
+    const cur = parseFloat(weight.replace(',', '.'))
+    const from = isNaN(cur) ? (orderedKg ?? 0) : cur
+    const next = Math.round((from + delta) * 1000) / 1000
+    if (isNaN(cur) && next <= 0) return
+    const text = next > 0 ? String(next) : ''
+    setWeight(text)
+    saveWeight(text)
+  }
 
   async function saveBoxExactUnits() {
     const parsed = parseInt(boxExact.trim(), 10)

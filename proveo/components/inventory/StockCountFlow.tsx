@@ -1,23 +1,27 @@
 'use client'
 
-import { useState, useMemo, useTransition, useEffect, useSyncExternalStore } from 'react'
+import { useState, useMemo, useTransition, useEffect, useRef, useSyncExternalStore } from 'react'
 import { applyStockCount } from '@/app/actions/stockCount'
 import { X, ClipboardList, ArrowRight, ArrowLeft, Check, Search, WifiOff } from 'lucide-react'
 
 // El recuento en curso se guarda en la propia tablet (no en internet) a cada cifra que se escribe, para que
 // no se pierda si dentro del congelador se corta la conexión, se recarga la página o se cierra la ventana.
 const DRAFT_KEY = 'proveo.stockcount.draft'
-const DRAFT_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000
-type Draft = { counts: Record<string, string>; category: string; savedAt: number }
+const DRAFT_OLD_AFTER_MS = 3 * 24 * 60 * 60 * 1000
+// base: stock que tenía el sistema al contar cada producto (para avisar si después se ha movido).
+// savedAt: cuándo se EMPEZÓ el recuento. Un recuento sin aplicar nunca se borra solo: si es antiguo se avisa.
+type Draft = { counts: Record<string, string>; base: Record<string, number>; category: string; savedAt: number }
 
-function readDraft(): Draft | null {
+function readDraft(): (Draft & { old: boolean }) | null {
   try {
     const raw = localStorage.getItem(DRAFT_KEY)
     if (!raw) return null
     const d = JSON.parse(raw) as Draft
-    if (!d || typeof d.counts !== 'object' || Date.now() - Number(d.savedAt) > DRAFT_MAX_AGE_MS) return null
+    if (!d || typeof d.counts !== 'object') return null
     const counts = Object.fromEntries(Object.entries(d.counts).filter(([, v]) => typeof v === 'string' && v.trim() !== ''))
-    return Object.keys(counts).length > 0 ? { counts, category: typeof d.category === 'string' ? d.category : 'todas', savedAt: d.savedAt } : null
+    const base = d.base && typeof d.base === 'object' ? d.base : {}
+    const old = Date.now() - Number(d.savedAt) > DRAFT_OLD_AFTER_MS
+    return Object.keys(counts).length > 0 ? { counts, base, category: typeof d.category === 'string' ? d.category : 'todas', savedAt: d.savedAt, old } : null
   } catch { return null }
 }
 function writeDraft(d: Draft | null) {
@@ -44,13 +48,15 @@ export function StockCountFlow({ rows, categories, onClose, onApplied }: {
   rows: InventoryRow[]; categories: Category[]; onClose: () => void; onApplied: () => void
 }) {
   // Si había un recuento sin terminar guardado en la tablet, se recupera y se sigue por donde iba
-  const [draft] = useState<Draft | null>(readDraft)
+  const [draft] = useState(readDraft)
   const [recovered, setRecovered] = useState(!!draft)
   const online = useOnline()
   const [step, setStep] = useState<'setup' | 'count' | 'review' | 'done'>(draft ? 'count' : 'setup')
   const [categoryFilter, setCategoryFilter] = useState<string>(draft?.category ?? 'todas')
   const [search, setSearch] = useState('')
   const [counts, setCounts] = useState<Record<string, string>>(draft?.counts ?? {})
+  const [base, setBase] = useState<Record<string, number>>(draft?.base ?? {})
+  const startedAt = useRef(draft?.savedAt ?? 0)
   const [pending, startTransition] = useTransition()
   const [error, setError] = useState<string | null>(null)
   const [appliedCount, setAppliedCount] = useState(0)
@@ -69,11 +75,18 @@ export function StockCountFlow({ rows, categories, onClose, onApplied }: {
   useEffect(() => {
     if (step === 'done') return
     const filled = Object.fromEntries(Object.entries(counts).filter(([, v]) => v.trim() !== ''))
-    writeDraft(Object.keys(filled).length > 0 ? { counts: filled, category: categoryFilter, savedAt: Date.now() } : null)
-  }, [counts, categoryFilter, step])
+    if (Object.keys(filled).length === 0) { startedAt.current = 0; writeDraft(null); return }
+    startedAt.current ||= Date.now() // el recuento empieza con la primera cifra
+    writeDraft({ counts: filled, base, category: categoryFilter, savedAt: startedAt.current })
+  }, [counts, base, categoryFilter, step])
 
   function discardDraft() {
-    setCounts({}); setRecovered(false); writeDraft(null)
+    setCounts({}); setBase({}); setRecovered(false); writeDraft(null)
+  }
+
+  function setCount(row: InventoryRow, value: string) {
+    setCounts(prev => ({ ...prev, [row.product_id]: value }))
+    setBase(prev => ({ ...prev, [row.product_id]: Number(row.current_stock) }))
   }
 
   const countedIds = Object.keys(counts).filter(id => counts[id].trim() !== '')
@@ -89,6 +102,10 @@ export function StockCountFlow({ rows, categories, onClose, onApplied }: {
       .filter((d): d is { row: InventoryRow; counted: number; delta: number } => d !== null)
   }, [countedIds, counts, rows])
 
+  // El stock del sistema ha cambiado desde que se contó (un pedido, una entrada…): aplicar lo contado lo desharía
+  const movedSinceCount = (row: InventoryRow) => base[row.product_id] !== undefined && base[row.product_id] !== Number(row.current_stock)
+  const movedCount = diffs.filter(d => d.delta !== 0 && movedSinceCount(d.row)).length
+
   function confirmApply() {
     setError(null)
     startTransition(async () => {
@@ -101,7 +118,7 @@ export function StockCountFlow({ rows, categories, onClose, onApplied }: {
       } catch {
         setError(typeof navigator !== 'undefined' && !navigator.onLine
           ? 'Sin conexión: el recuento NO se ha aplicado todavía. Tus cantidades siguen guardadas en esta tablet; cuando tengas internet, vuelve a pulsar «Confirmar y aplicar».'
-          : 'No se pudo aplicar el recuento. Tus cantidades siguen guardadas en esta tablet; inténtalo de nuevo.')
+          : 'No se pudo aplicar el recuento completo (puede que solo se haya guardado una parte). Tus cantidades siguen guardadas en esta tablet; vuelve a pulsar «Confirmar y aplicar».')
       }
     })
   }
@@ -165,7 +182,7 @@ export function StockCountFlow({ rows, categories, onClose, onApplied }: {
               )}
               {recovered && countedIds.length > 0 && (
                 <p className="flex items-center justify-between gap-2 text-xs text-blue-800 bg-blue-50 border border-blue-200 rounded-lg px-2.5 py-1.5">
-                  <span>Recuento recuperado: {countedIds.length} producto{countedIds.length !== 1 ? 's' : ''} ya contado{countedIds.length !== 1 ? 's' : ''}.</span>
+                  <span>Recuento recuperado, empezado el {new Date(draft?.savedAt ?? 0).toLocaleString('es-ES', { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}: {countedIds.length} producto{countedIds.length !== 1 ? 's' : ''} ya contado{countedIds.length !== 1 ? 's' : ''}.{draft?.old && <strong> Tiene más de 3 días: revísalo antes de aplicarlo.</strong>}</span>
                   <button type="button" onClick={discardDraft} className="font-semibold underline shrink-0">Empezar de cero</button>
                 </p>
               )}
@@ -180,7 +197,7 @@ export function StockCountFlow({ rows, categories, onClose, onApplied }: {
                     <input
                       type="number" step="0.001" min="0" placeholder="—"
                       value={counts[row.product_id] ?? ''}
-                      onChange={e => setCounts(prev => ({ ...prev, [row.product_id]: e.target.value }))}
+                      onChange={e => setCount(row, e.target.value)}
                       className={`w-24 shrink-0 border rounded-lg px-2.5 py-1.5 text-sm text-center focus:outline-none focus:ring-2 focus:ring-[#1E2B28] ${
                         raw !== '' ? 'border-[#1E2B28] bg-[#1E2B28]/5' : 'border-gray-200'
                       }`}
@@ -208,6 +225,11 @@ export function StockCountFlow({ rows, categories, onClose, onApplied }: {
 
         {step === 'review' && (
           <>
+            {movedCount > 0 && (
+              <p className="mx-6 mt-4 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                El stock de {movedCount} producto{movedCount !== 1 ? 's' : ''} ha cambiado desde que se contó. Cuéntalo{movedCount !== 1 ? 's' : ''} otra vez antes de confirmar.
+              </p>
+            )}
             <div className="max-h-[26rem] overflow-y-auto divide-y divide-gray-50">
               {diffs.length === 0 ? (
                 <p className="text-center py-10 text-gray-600 text-sm">Ningún valor válido para aplicar</p>
@@ -219,6 +241,9 @@ export function StockCountFlow({ rows, categories, onClose, onApplied }: {
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-black truncate">{d.row.product_name}</p>
                       <p className="text-xs text-gray-600">Sistema: {d.row.current_stock} {d.row.product_unit} · Contado: {d.counted} {d.row.product_unit}</p>
+                      {movedSinceCount(d.row) && (
+                        <p className="text-xs font-medium text-amber-800">Al contarlo, el sistema tenía {base[d.row.product_id]} {d.row.product_unit}</p>
+                      )}
                     </div>
                     <span className={`text-sm font-semibold shrink-0 ${d.delta > 0 ? 'text-green-600' : 'text-red-500'}`}>
                       {d.delta > 0 ? '+' : ''}{d.delta.toFixed(3).replace(/\.?0+$/, '')} {d.row.product_unit}

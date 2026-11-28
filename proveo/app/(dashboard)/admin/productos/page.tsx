@@ -88,6 +88,7 @@ export default async function AdminProductosPage() {
         restaurants={rowsOf<{ id: string; name: string; is_external?: boolean | null }>(restaurants).filter(r => !r.is_external)}
         favorites={rowsOf<{ organization_id: string; product_id: string }>(favorites)}
         isNave
+        tanda={{ labor: laborEnabled && notesEnabled, cost: costEnabled && laborEnabled && notesEnabled, pack: packEnabled && costEnabled && laborEnabled && notesEnabled, detail: detailEnabled && packEnabled && costEnabled && laborEnabled && notesEnabled }}
         gate={{ codeConfigured, unlocked, locked }}
       />
     </div>

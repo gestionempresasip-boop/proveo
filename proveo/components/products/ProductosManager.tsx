@@ -328,10 +328,23 @@ function loadAssumptions(): PricingAssumptions {
   return DEFAULT_ASSUMPTIONS
 }
 
+// Qué datos de la tanda se pueden guardar (depende de las columnas que existan en la base de datos)
+type TandaColumns = { labor: boolean; cost: boolean; pack: boolean; detail: boolean }
 type TandaItem = { name: string; qty: string; unit: 'kg' | 'g' | 'l' | 'ml' | 'ud'; cost: string }
 // Envases de distinto tamaño dentro de la misma tanda: n envases que llevan «qty unit» cada uno (y, opcional, lo que cuesta cada envase)
 type PackLine = { n: string; qty: string; unit: 'g' | 'kg' | 'ml' | 'l' | 'ud'; cost: string }
 type TandaDetail = { items?: TandaItem[]; prodQty?: string; prodUnit?: string; packQty?: string; packUnit?: string; packs?: PackLine[]; envN?: string; envEach?: string }
+
+const toNum = (s: string) => Number(s.replace(',', '.')) || 0
+const round4 = (n: number) => Math.round(n * 10000) / 10000
+
+// Coste medio del envase según la lista de tamaños. Null si no hay envases o falta algún precio: un envase
+// sin precio no cuenta como gratis (para eso se escribe 0).
+function packAverageCost(list: PackLine[]): number | null {
+  const used = list.filter(p => toNum(p.n) > 0)
+  if (used.length === 0 || used.some(p => p.cost.trim() === '')) return null
+  return round4(used.reduce((a, p) => a + toNum(p.n) * toNum(p.cost), 0) / used.reduce((a, p) => a + toNum(p.n), 0))
+}
 
 function PricingCalculator({
   cost_price: initCost = 0,
@@ -393,10 +406,20 @@ function PricingCalculator({
     name: String(i?.name ?? ''), qty: String(i?.qty ?? ''), cost: String(i?.cost ?? ''),
     unit: (['kg', 'g', 'l', 'ml', 'ud'] as const).find(u => u === i?.unit) ?? 'kg',
   })))
-  const [packs, setPacks] = useState<PackLine[]>(() => (Array.isArray(initDetail?.packs) ? initDetail.packs : []).map(p => ({
+  const [savedPacks, setPacks] = useState<PackLine[]>(() => (Array.isArray(initDetail?.packs) ? initDetail.packs : []).map(p => ({
     n: String(p?.n ?? ''), qty: String(p?.qty ?? ''), cost: String(p?.cost ?? ''),
     unit: (['g', 'kg', 'ml', 'l', 'ud'] as const).find(u => u === p?.unit) ?? 'g',
   })))
+  // Los envases de distinto tamaño solo existen en unidades sin peso fijo (bolsa, caja, ración…). En otra unidad
+  // la lista guardada no cuenta en los cálculos (quedaría oculta y bloqueándolos), pero se conserva al guardar.
+  const packsAllowed = !!unit && !['kg', 'g', 'l', 'ml'].includes(unit) && kgPerUnit(unit) == null
+  const packs = packsAllowed ? savedPacks : []
+  // Envase por unidad escrito a mano (o guardado así): se vuelve a él cuando se quita lo que lo estaba calculando
+  const [envManual, setEnvManual] = useState(() => {
+    const fromBox = toNum(String(initDetail?.envN ?? '')) > 0 && toNum(String(initDetail?.envEach ?? '')) > 0
+    const fromPacks = packAverageCost(packs) === Number(initEnvase)
+    return !fromBox && !fromPacks && initEnvase ? String(initEnvase) : ''
+  })
   const [assume, setAssume] = useState<PricingAssumptions>(loadAssumptions)
   const [showAssume, setShowAssume] = useState(false)
   const [openReco, setOpenReco] = useState(false)
@@ -406,7 +429,6 @@ function PricingCalculator({
     setAssume(next)
     try { localStorage.setItem('proveo.pricing.assumptions', JSON.stringify(next)) } catch { /* ignorar */ }
   }
-  const toNum = (s: string) => Number(s.replace(',', '.')) || 0
 
   // Coste total ÷ unidades + envase = coste por unidad (se puede corregir a mano en su casilla)
   // Producto que ya tiene precio: al tocar tanda, horas o envase el precio NO se mueve (si no, el mismo margen
@@ -416,19 +438,27 @@ function PricingCalculator({
     const p = !touched && fallbackPrice > 0 ? fallbackPrice : priceNoIva
     if (p > 0) { setSource('sin'); setTyped(String(Math.round(p * 10000) / 10000)) }
   }
-  function applyBatch(p: { cost?: string; units?: string; envase?: string; envN?: string; envEach?: string }) {
+  // envase: escrito a mano. packEnvase: calculado desde la lista de tamaños.
+  function applyBatch(p: { cost?: string; units?: string; envase?: string; packEnvase?: string; envN?: string; envEach?: string }) {
     freezePrice()
     setTouched(true)
     const c = toNum(p.cost ?? batchCost), u = toNum(p.units ?? batchUnits)
-    // Escribir el envase por unidad a mano deja sin efecto el «envases de toda la tanda»
-    const nn = p.envase !== undefined ? '' : (p.envN ?? envN)
-    const ee = p.envase !== undefined ? '' : (p.envEach ?? envEach)
-    let e = toNum(p.envase ?? envaseCost)
-    if (nn !== '' || ee !== '') {
-      // Envase por unidad = (envases × lo que cuesta cada uno) ÷ unidades que salen; se recalcula si cambian las unidades
-      e = u > 0 ? Math.round(((toNum(nn) * toNum(ee)) / u) * 10000) / 10000 : 0
-      setEnvaseCost(e > 0 ? String(e) : '')
-    } else if (p.envase !== undefined) setEnvaseCost(p.envase)
+    // Cualquiera de los dos deja sin efecto el «envases de toda la tanda»
+    const clearBox = p.envase !== undefined || p.packEnvase !== undefined
+    const nn = clearBox ? '' : (p.envN ?? envN)
+    const ee = clearBox ? '' : (p.envEach ?? envEach)
+    let envase = p.envase ?? p.packEnvase
+    if (envase === undefined && (nn !== '' || ee !== '')) {
+      // Envase por unidad = (envases × lo que cuesta cada uno) ÷ unidades que salen. Solo con los tres datos;
+      // si falta alguno se vuelve al de antes y, si no se conoce, se deja como está: nunca se borra solo.
+      const average = packAverageCost(packs)
+      envase = toNum(nn) > 0 && toNum(ee) > 0 && u > 0
+        ? String(round4((toNum(nn) * toNum(ee)) / u))
+        : average != null ? String(average) : envManual || undefined
+    }
+    if (envase !== undefined) setEnvaseCost(envase)
+    if (p.envase !== undefined) setEnvManual(p.envase)
+    const e = toNum(envase ?? envaseCost)
     setEnvN(nn); setEnvEach(ee)
     if (p.cost !== undefined) setBatchCost(p.cost)
     if (p.units !== undefined) setBatchUnits(p.units)
@@ -470,15 +500,22 @@ function PricingCalculator({
   const packsMismatch = packs.some(p => toNum(p.qty) > 0 && familyOf(p.unit) !== familyOf(prodUnit))
   const packedBase = packs.reduce((a, p) => (familyOf(p.unit) === familyOf(prodUnit) ? a + toNum(p.n) * toNum(p.qty) * FACTOR[p.unit] : a), 0)
   const packedDiff = prodBase > 0 && packedBase > 0 ? Math.round(((prodBase - packedBase) / FACTOR[prodUnit]) * 1000) / 1000 : null
-  const packsEnvase = packsCount > 0 && packs.some(p => toNum(p.cost) > 0)
-    ? Math.round((packs.reduce((a, p) => a + toNum(p.n) * toNum(p.cost), 0) / packsCount) * 10000) / 10000 : null
+  const packsEnvase = packAverageCost(packs)
+  const packsMissingCost = packsEnvase == null && packsCount > 0 && packs.some(p => p.cost.trim() !== '')
   function updatePacks(next: PackLine[]) {
     setPacks(next)
     const count = next.reduce((a, p) => a + toNum(p.n), 0)
-    const patch: { units?: string; envase?: string } = {}
+    const patch: { units?: string; packEnvase?: string } = {}
     if (count > 0) patch.units = String(Math.round(count * 100) / 100)
-    if (count > 0 && next.some(p => toNum(p.cost) > 0)) patch.envase = String(Math.round((next.reduce((a, p) => a + toNum(p.n) * toNum(p.cost), 0) / count) * 10000) / 10000)
-    if (patch.units !== undefined || patch.envase !== undefined) applyBatch(patch)
+    // Ya no quedan tamaños en la lista: las unidades vuelven a salir de total ÷ contenido, si se puede
+    else if (packsCount > 0 && next.length === 0 && prodBase > 0 && packBase > 0 && familyOf(prodUnit) === packFamily) {
+      patch.units = String(Math.round((prodBase / packBase) * 100) / 100)
+    }
+    const average = packAverageCost(next)
+    if (average != null) patch.packEnvase = String(average)
+    // Se ha quitado un precio que estaba calculando el envase: se vuelve al escrito antes, si lo había
+    else if (packsEnvase != null && envManual && toNum(envaseCost) === packsEnvase) patch.packEnvase = envManual
+    if (patch.units !== undefined || patch.packEnvase !== undefined) applyBatch(patch)
   }
   // Cualquier cambio en ingredientes / total producido / contenido del envase: recalcula coste total y unidades
   function updateTanda(o: { items?: TandaItem[]; q?: string; u?: string; pq?: string; pu?: string }) {
@@ -559,7 +596,7 @@ function PricingCalculator({
       {laborEnabled && costEnabled && packEnabled && <input type="hidden" name="packaging_cost" value={envaseCost} />}
       {laborEnabled && costEnabled && packEnabled && detailEnabled && (
         <input type="hidden" name="batch_detail"
-          value={items.length === 0 && !prodQty && !packQty && packs.length === 0 && !envN && !envEach ? '' : JSON.stringify({ items, prodQty, prodUnit, packQty, packUnit, packs, envN, envEach })} />
+          value={items.length === 0 && !prodQty && !packQty && savedPacks.length === 0 && !envN && !envEach ? '' : JSON.stringify({ items, prodQty, prodUnit, packQty, packUnit, packs: savedPacks, envN, envEach })} />
       )}
 
       {/* Tanda de producción */}
@@ -702,7 +739,7 @@ function PricingCalculator({
               <div className="space-y-1.5">
                 {packs.length > 0 && (
                   <>
-                    <p className="text-[11px] font-semibold text-gray-700">Cuántos envases hay de cada tamaño <span className="font-normal text-gray-500">(el coste del envase es opcional)</span></p>
+                    <p className="text-[11px] font-semibold text-gray-700">Cuántos envases hay de cada tamaño <span className="font-normal text-gray-500">(el coste del envase es opcional; si lo pones, ponlo en todos)</span></p>
                     {packs.map((p, i) => {
                       const setPack = (patch: Partial<PackLine>) => updatePacks(packs.map((x, j) => (j === i ? { ...x, ...patch } : x)))
                       return (
@@ -730,6 +767,7 @@ function PricingCalculator({
                           {packsEnvase != null && <> · envase medio: <b className="text-black">{eur(packsEnvase)} €</b></>}
                         </p>
                       )}
+                    {packsMissingCost && <p className="text-[11px] text-red-600 font-semibold">Falta el precio del envase en algún tamaño (si no cuesta nada, escribe 0). Hasta entonces no se calcula con estos precios.</p>}
                     <p className="text-[11px] text-gray-500">El coste por unidad es la media de todos los tamaños. Si cada tamaño se vende a un precio distinto, créalo como producto aparte.</p>
                   </>
                 )}
@@ -1204,10 +1242,11 @@ function EditModal({
 // ── New product modal ─────────────────────────────────────────────────────────
 
 function NuevoModal({
-  categories, defaultCategoryId, isNave, onClose,
+  categories, defaultCategoryId, isNave, tanda, onClose,
 }: {
-  categories: Category[]; defaultCategoryId?: string; isNave?: boolean; onClose: () => void
+  categories: Category[]; defaultCategoryId?: string; isNave?: boolean; tanda?: TandaColumns; onClose: () => void
 }) {
+  const [warning, setWarning] = useState<string | null>(null)
   const [pending, startTransition] = useTransition()
   const [done, setDone] = useState(false)
   const [allowsBox, setAllowsBox] = useState(false)
@@ -1215,7 +1254,12 @@ function NuevoModal({
   function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const fd = new FormData(e.currentTarget)
-    startTransition(async () => { await createProduct(fd); setDone(true); setTimeout(onClose, 600) })
+    startTransition(async () => {
+      const { warning } = await createProduct(fd)
+      setDone(true)
+      if (warning) setWarning(warning) // se deja abierto para que se lea
+      else setTimeout(onClose, 600)
+    })
   }
 
   const catForSelect = defaultCategoryId ?? ''
@@ -1229,7 +1273,8 @@ function NuevoModal({
         </div>
         <form onSubmit={handleSubmit} className="px-6 py-4 space-y-4">
           {isNave && (
-            <PricingCalculator iva_rate={0.10} isNew />
+            <PricingCalculator iva_rate={0.10} isNew
+              laborEnabled={tanda?.labor} costEnabled={tanda?.cost} packEnabled={tanda?.pack} detailEnabled={tanda?.detail} />
           )}
           {/* Inline fields (same as ProductFields but with defaultCategoryId) */}
           <div className="space-y-3">
@@ -1332,8 +1377,9 @@ function NuevoModal({
             </div>
           </div>
 
+          {warning && <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">{warning}</p>}
           <div className="flex gap-2 pt-1">
-            <button type="button" onClick={onClose} className="flex-1 border border-gray-200 text-gray-600 rounded-lg py-2 text-sm font-medium hover:bg-gray-50">Cancelar</button>
+            <button type="button" onClick={onClose} className="flex-1 border border-gray-200 text-gray-600 rounded-lg py-2 text-sm font-medium hover:bg-gray-50">{warning ? 'Cerrar' : 'Cancelar'}</button>
             <button type="submit" disabled={pending || done} className="flex-1 bg-[#1E2B28] text-white rounded-lg py-2 text-sm font-medium hover:bg-[#141F1C] disabled:opacity-60">
               {done ? '✓ Creado' : pending ? 'Creando...' : 'Crear producto'}
             </button>
@@ -2258,8 +2304,9 @@ function GateBar({ gate, onUnlock }: { gate: Gate; onUnlock: () => void }) {
 }
 
 export function ProductosManager({
-  products, categories, restaurants = [], favorites = [], isNave, gate,
+  products, categories, restaurants = [], favorites = [], isNave, tanda, gate,
 }: {
+  tanda?: TandaColumns
   products: Product[]
   categories: Category[]
   restaurants?: Restaurant[]
@@ -2384,6 +2431,7 @@ export function ProductosManager({
           categories={categories}
           defaultCategoryId={nuevoDefaultCat}
           isNave={isNave}
+          tanda={tanda}
           onClose={() => { setShowNuevo(false); setNuevoDefaultCat(undefined) }}
         />
       )}
