@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition, useMemo, useEffect, useCallback, createContext, useContext } from 'react'
+import { useState, useTransition, useMemo, useEffect, useCallback, useRef, createContext, useContext } from 'react'
 import Link from 'next/link'
 import { History, Package, Pencil, Trash2, Eye, EyeOff, Plus, X, Check, ChevronDown, ChevronRight, Sparkles, Tag, Euro, Search, Calculator, Star, ShieldCheck, ArrowUp, Lock, LockOpen } from 'lucide-react'
 import {
@@ -346,6 +346,17 @@ function packAverageCost(list: PackLine[]): number | null {
   return round4(used.reduce((a, p) => a + toNum(p.n) * toNum(p.cost), 0) / used.reduce((a, p) => a + toNum(p.n), 0))
 }
 
+// El tiempo de trabajo se escribe en horas y minutos; en la base de datos se sigue guardando en horas decimales
+// (1:30 = 1.5), que es lo que usan los cálculos.
+function splitHours(hours: number) {
+  const total = Math.round(hours * 60)
+  return total > 0 ? { h: String(Math.floor(total / 60)), m: String(total % 60).padStart(2, '0') } : { h: '', m: '' }
+}
+function timeText(hours: number) {
+  const total = Math.round(hours * 60), h = Math.floor(total / 60), m = total % 60
+  return [h > 0 ? h + ' h' : '', m > 0 || h === 0 ? m + ' min' : ''].filter(Boolean).join(' ')
+}
+
 function PricingCalculator({
   cost_price: initCost = 0,
   margin: initMargin = 0,      // stored as decimal 0–n, e.g. 0.25 = 25%
@@ -390,7 +401,10 @@ function PricingCalculator({
   // Tanda: lo que costó entera, cuántas unidades salieron y las horas de trabajo
   const [batchCost, setBatchCost]   = useState(initBatchCost ? String(initBatchCost) : '')
   const [batchUnits, setBatchUnits] = useState(initBatch ? String(initBatch) : '')
+  // laborHours solo cambia si se escribe en las casillas: así, sin tocarlas, se guarda exactamente lo que había
   const [laborHours, setLaborHours] = useState(initHours ? String(initHours) : '')
+  const [time, setTime] = useState(() => splitHours(Number(initHours) || 0))
+  const minutesRef = useRef<HTMLInputElement>(null)
   // Coste del envase por unidad (bolsa, barqueta, cajón…): se suma a la materia prima de la tanda
   const [envaseCost, setEnvaseCost] = useState(initEnvase ? String(initEnvase) : '')
   // O bien: cuántos envases se gastan en TODA la tanda y lo que cuesta cada uno (se reparte entre las unidades que salen)
@@ -466,6 +480,23 @@ function PricingCalculator({
   }
   function setBatch(field: 'cost' | 'units' | 'envase', v: string) {
     applyBatch(field === 'cost' ? { cost: v } : field === 'units' ? { units: v } : { envase: v })
+  }
+  function setLaborTime(h: string, m: string) {
+    freezePrice(); setTouched(true); setTime({ h, m })
+    const total = toNum(h) * 60 + toNum(m)
+    setLaborHours(total > 0 ? String(round4(total / 60)) : '')
+  }
+  // En la casilla de horas se puede escribir «1:30» seguido: lo que va tras los dos puntos pasa a los minutos
+  function typeHours(raw: string) {
+    const parts = raw.match(/^(\d*)\s*[:.,hH]\s*(\d*)/)
+    if (!parts) { setLaborTime(raw.replace(/\D/g, ''), time.m); return }
+    setLaborTime(parts[1], parts[2] ? parts[2].slice(0, 3) : time.m)
+    minutesRef.current?.focus()
+    if (!parts[2]) minutesRef.current?.select()
+  }
+  // Al salir de los minutos: 90 pasa a 1 h 30 y 5 se ve como 05 (el tiempo no cambia)
+  function tidyMinutes() {
+    if (time.m !== '') setTime(splitHours((toNum(time.h) * 60 + toNum(time.m)) / 60))
   }
   const perUnitFromBatch = toNum(batchCost) > 0 && toNum(batchUnits) > 0 ? toNum(batchCost) / toNum(batchUnits) : null
   const envTotal = toNum(envN) * toNum(envEach)
@@ -652,9 +683,15 @@ function PricingCalculator({
               placeholder="Ej: 153" className={small} />
           </div>
           <div>
-            <label className="text-[11px] text-gray-700 font-medium block mb-0.5">Horas de trabajo</label>
-            <input type="text" inputMode="decimal" value={laborHours} onChange={e => { freezePrice(); setTouched(true); setLaborHours(e.target.value) }}
-              placeholder="Ej: 6" className={small} />
+            <label className="text-[11px] text-gray-700 font-medium block mb-0.5">Tiempo de trabajo (horas : minutos)</label>
+            <div className="flex items-center gap-1.5">
+              <input type="text" inputMode="numeric" value={time.h} onChange={e => typeHours(e.target.value)} onFocus={e => e.target.select()}
+                placeholder="h" aria-label="Horas de trabajo" className={`${small} min-w-0 text-center`} />
+              <span className="text-sm font-semibold text-gray-700">:</span>
+              <input ref={minutesRef} type="text" inputMode="numeric" value={time.m} onFocus={e => e.target.select()} onBlur={tidyMinutes}
+                onChange={e => setLaborTime(time.h, e.target.value.replace(/\D/g, '').slice(0, 3))}
+                placeholder="min" aria-label="Minutos de trabajo" className={`${small} min-w-0 text-center`} />
+            </div>
           </div>
           <div>
             <label className="text-[11px] text-gray-700 font-medium block mb-0.5">Coste del envase (€ por unidad)</label>
@@ -844,7 +881,7 @@ function PricingCalculator({
 
       {withLabor && rec && (
         <p className="text-[11px] text-gray-700 tabular-nums bg-white/70 rounded px-2 py-1.5 border border-amber-100">
-          Coste completo por unidad <b className="text-black">{eur(rec.fullCost)} €</b> = materia prima {eur(rec.materia)} + mano de obra {eur(rec.labor)} ({laborHours} h × {assume.laborRate} €/h) + indirectos {eur(rec.indirect)} ({assume.indirectPct} %). El margen se calcula sobre este coste.
+          Coste completo por unidad <b className="text-black">{eur(rec.fullCost)} €</b> = materia prima {eur(rec.materia)} + mano de obra {eur(rec.labor)} ({timeText(toNum(laborHours))} × {assume.laborRate} €/h) + indirectos {eur(rec.indirect)} ({assume.indirectPct} %). El margen se calcula sobre este coste.
         </p>
       )}
       {cost > 0 && !withLabor && (
