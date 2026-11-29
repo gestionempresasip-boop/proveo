@@ -1304,14 +1304,21 @@ function NuevoModal({
   const [done, setDone] = useState(false)
   const [allowsBox, setAllowsBox] = useState(false)
   const [boxLabel, setBoxLabel] = useState<'caja' | 'bolsa'>('caja')
+  const [unit, setUnit] = useState<string>(UNIT_OPTIONS[0].value)
   function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const fd = new FormData(e.currentTarget)
+    setWarning(null)
     startTransition(async () => {
-      const { warning } = await createProduct(fd)
-      setDone(true)
-      if (warning) setWarning(warning) // se deja abierto para que se lea
-      else setTimeout(onClose, 600)
+      try {
+        const { warning } = await createProduct(fd)
+        setDone(true)
+        if (warning) setWarning(warning) // se deja abierto para que se lea
+        else setTimeout(onClose, 600)
+      } catch {
+        // Puede haberse creado aunque no llegue la respuesta
+        setWarning('No se ha podido confirmar. Antes de volver a intentarlo, mira en la lista si el producto ya aparece.')
+      }
     })
   }
 
@@ -1325,8 +1332,16 @@ function NuevoModal({
           <button onClick={onClose} className="text-gray-600 hover:text-gray-600"><X className="w-5 h-5" /></button>
         </div>
         <form onSubmit={handleSubmit} className="px-6 py-4 space-y-4">
+          {/* La unidad va primero porque la calculadora cuenta en ella.
+              shortcut: si se cambia después de rellenar la tanda, las unidades se recalculan al tocar un ingrediente o envase */}
+          <div>
+            <label className="text-xs text-gray-700 font-medium block mb-1">Unidad *</label>
+            <select name="unit" value={unit} onChange={e => setUnit(e.target.value)} className="w-full border border-[#1E2B28]/25 bg-[#1E2B28]/10 text-black rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#1E2B28]">
+              {UNIT_OPTIONS.map(u => <option key={u.value} value={u.value}>{u.label}</option>)}
+            </select>
+          </div>
           {isNave && (
-            <PricingCalculator iva_rate={0.10} isNew
+            <PricingCalculator iva_rate={0.10} isNew unit={unit}
               laborEnabled={tanda?.labor} costEnabled={tanda?.cost} packEnabled={tanda?.pack} detailEnabled={tanda?.detail} />
           )}
           {/* Inline fields (same as ProductFields but with defaultCategoryId) */}
@@ -1354,24 +1369,16 @@ function NuevoModal({
                 ))}
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="text-xs text-gray-700 font-medium block mb-1">
-                  {isNave ? 'Precio sin IVA (€)' : 'Precio (€) *'}
-                </label>
-                <input name="price" type="number" step="0.0001" min="0" defaultValue="0"
-                  required={!isNave}
-                  className={`w-full border rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#1E2B28] ${
-                    isNave ? 'border-gray-100 bg-gray-50 text-gray-600' : 'border-gray-200'
-                  }`} />
-                {isNave && <p className="text-xs text-gray-600 mt-0.5">Se calcula arriba</p>}
-              </div>
-              <div>
-                <label className="text-xs text-gray-700 font-medium block mb-1">Unidad *</label>
-                <select name="unit" className="w-full border border-[#1E2B28]/25 bg-[#1E2B28]/10 text-black rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#1E2B28]">
-                  {UNIT_OPTIONS.map(u => <option key={u.value} value={u.value}>{u.label}</option>)}
-                </select>
-              </div>
+            <div>
+              <label className="text-xs text-gray-700 font-medium block mb-1">
+                {isNave ? 'Precio sin IVA (€)' : 'Precio (€) *'}
+              </label>
+              <input name="price" type="number" step="0.0001" min="0" defaultValue="0"
+                required={!isNave}
+                className={`w-full border rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#1E2B28] ${
+                  isNave ? 'border-gray-100 bg-gray-50 text-gray-600' : 'border-gray-200'
+                }`} />
+              {isNave && <p className="text-xs text-gray-600 mt-0.5">Se calcula arriba</p>}
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>

@@ -97,7 +97,7 @@ function ItemRow({
   onPreparedChange: (itemId: string, prepared: boolean) => void
   onLotChange: (itemId: string, lot: string) => void
   onWeightChange: (itemId: string, weight: number | null) => void
-  onBoxExactUnitsChange: (itemId: string, exactUnits: number) => void
+  onBoxExactUnitsChange: (itemId: string, exactUnits: number | null) => void
 }) {
   const [editing, setEditing] = useState(false)
   const [value, setValue] = useState(String(item.rectified_quantity ?? item.quantity))
@@ -186,7 +186,7 @@ function ItemRow({
       await setItemBoxExactUnits(item.id, parsed)
     } catch {
       setBoxExact(prev != null ? String(prev) : '')
-      onBoxExactUnitsChange(item.id, prev ?? 0)
+      onBoxExactUnitsChange(item.id, prev ?? null)
       setBoxSyncError('No se pudo guardar las unidades exactas, inténtalo de nuevo')
       setTimeout(() => setBoxSyncError(null), 3000)
     }
@@ -254,6 +254,8 @@ function ItemRow({
         <button onClick={cancelItem} disabled={pending} className="flex items-center gap-1 text-xs font-medium text-red-600 hover:bg-red-50 px-2 py-1 rounded-lg">
           <Ban className="w-3 h-3" /> Cancelar este artículo
         </button>
+        {/* Si falla, la edición sigue abierta: el aviso tiene que verse aquí */}
+        {syncError && <p className="text-red-600">{syncError}</p>}
       </div>
     )
   }
@@ -633,7 +635,7 @@ function OrderCard({
   onPreparedChange: (orderId: string, itemId: string, prepared: boolean) => void
   onLotChange: (orderId: string, itemId: string, lot: string) => void
   onWeightChange: (orderId: string, itemId: string, weight: number | null) => void
-  onBoxExactUnitsChange: (orderId: string, itemId: string, exactUnits: number) => void
+  onBoxExactUnitsChange: (orderId: string, itemId: string, exactUnits: number | null) => void
   currentUserId: string
 }) {
   const [expanded, setExpanded] = useState(false)
@@ -802,12 +804,13 @@ export function PedidosNaveClient({ orders: initialOrders, trashCount, loadedFro
       ...o, order_items: o.order_items.map(it => it.id === itemId ? { ...it, actual_weight: weight } : it),
     }))
   }
-  function handleBoxExactUnitsChange(orderId: string, itemId: string, exactUnits: number) {
+  function handleBoxExactUnitsChange(orderId: string, itemId: string, exactUnits: number | null) {
     setOrders(prev => prev.map(o => o.id !== orderId ? o : {
       ...o, order_items: o.order_items.map(it => {
         if (it.id !== itemId) return it
         const boxCount = it.box_count ?? 1
-        return { ...it, box_exact_units: exactUnits, rectified_quantity: boxCount * exactUnits }
+        // null = se deshace un guardado fallido cuando aún no había unidades exactas (un 0 se vería como cancelado)
+        return { ...it, box_exact_units: exactUnits, rectified_quantity: exactUnits == null ? null : boxCount * exactUnits }
       }),
     }))
   }

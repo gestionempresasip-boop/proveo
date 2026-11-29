@@ -84,10 +84,11 @@ export async function createProduct(formData: FormData) {
       const shown = await sb.from('products').update({ is_active: true }).eq('id', product.id)
       if (shown.error) warnings.push('El producto se ha creado, pero sigue OCULTO. Hazlo visible desde la lista.')
     }
-    await syncProductCategories(sb, product.id, category_ids)
+    // El producto ya está creado: si fallan las categorías o la tanda se avisa sin lanzar error, para que no lo creen dos veces
+    try { await syncProductCategories(sb, product.id, category_ids) }
+    catch { warnings.push('No se han guardado las categorías del producto. Ábrelo desde la lista y vuelve a marcarlas.') }
     const tanda = readTandaFields(formData)
     if (tanda && Object.values(tanda).some(v => v != null)) {
-      // El producto ya está creado: si falla la tanda se avisa sin lanzar error, para que no lo creen dos veces
       try { await saveInternalNotes(sb, product.id, '', tanda) }
       catch { warnings.push('No se ha guardado la tanda del producto. Ábrelo desde la lista y vuelve a escribirla.') }
     }
@@ -115,9 +116,11 @@ async function saveInternalNotes(sb: any, productId: string, notes: string, labo
   const text = notes.trim()
   const hasLabor = !!labor && Object.values(labor).some(v => v != null)
   const { data: { user } } = await sb.auth.getUser()
+  const row = { product_id: productId, notes: text, updated_at: new Date().toISOString(), updated_by: user?.id ?? null, ...(labor ?? {}) }
+  // Con todo vacío no se crea fila, pero la que haya no se borra: solo cambian los campos que trae el formulario
   const res = (text || hasLabor)
-    ? await sb.from('product_internal_notes').upsert({ product_id: productId, notes: text, updated_at: new Date().toISOString(), updated_by: user?.id ?? null, ...(labor ?? {}) }, { onConflict: 'product_id' })
-    : await sb.from('product_internal_notes').delete().eq('product_id', productId)
+    ? await sb.from('product_internal_notes').upsert(row, { onConflict: 'product_id' })
+    : await sb.from('product_internal_notes').update(row).eq('product_id', productId)
   if (res.error) throw new Error('El producto se guardó, pero no las notas internas ni la tanda (falta ejecutar el SQL en Supabase).')
 }
 

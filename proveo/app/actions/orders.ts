@@ -156,8 +156,8 @@ export async function rectifyOrderItem(orderItemId: string, newQuantity: number,
   const supabase = await createClient()
   const sb = supabase as any
 
-  const { data: item } = await sb.from('order_items').select('*').eq('id', orderItemId).single()
-  if (!item) return
+  const { data: item, error: readError } = await sb.from('order_items').select('*').eq('id', orderItemId).single()
+  if (readError) throw new Error(readError.message)
 
   const total_price = newQuantity * Number(item.unit_price)
   // Lo que estaba reservado antes de esta rectificación
@@ -165,14 +165,15 @@ export async function rectifyOrderItem(orderItemId: string, newQuantity: number,
   // Diferencia a devolver al stock: positivo = vuelve a nave, negativo = sale más
   const stockDelta = prevReserved - newQuantity
 
-  // Update item and look up delivery note in parallel (independent operations)
-  const [{ error }, { data: deliveryNote }] = await Promise.all([
-    sb.from('order_items')
-      .update({ rectified_quantity: newQuantity, total_price, rectification_note: note || null })
-      .eq('id', orderItemId),
-    sb.from('delivery_notes').select('id').eq('order_id', item.order_id).maybeSingle(),
-  ])
+  const { error } = await sb.from('order_items')
+    .update({ rectified_quantity: newQuantity, total_price, rectification_note: note || null })
+    .eq('id', orderItemId)
   if (error) throw new Error(error.message)
+
+  // Antes de tocar el total y el stock: si el albarán falla, no cambia nada
+  const hasNote = await syncDeliveryNote(sb, orderItemId, item,
+    { delivered_quantity: newQuantity, total_price, note: note || null },
+    { rectified_quantity: item.rectified_quantity, total_price: item.total_price, rectification_note: item.rectification_note })
 
   // Recalculate order total after the item update has committed
   const { data: items } = await sb.from('order_items').select('quantity, rectified_quantity, unit_price').eq('order_id', item.order_id)
@@ -180,15 +181,9 @@ export async function rectifyOrderItem(orderItemId: string, newQuantity: number,
     (s: number, it: any) => s + Number(it.rectified_quantity ?? it.quantity) * Number(it.unit_price), 0
   )
 
-  // Write order total, sync delivery note, and adjust stock — all in parallel
+  // Write order total and adjust stock — in parallel
   await Promise.all([
     sb.from('orders').update({ total_price: orderTotal }).eq('id', item.order_id),
-    deliveryNote
-      ? sb.from('delivery_note_items')
-          .update({ delivered_quantity: newQuantity, total_price, note: note || null })
-          .eq('delivery_note_id', deliveryNote.id)
-          .eq('product_id', item.product_id)
-      : Promise.resolve(),
     stockDelta !== 0
       ? sb.rpc('adjust_nave_stock', { p_product_id: item.product_id, p_delta: stockDelta, p_reason: 'rectificacion', p_order_id: item.order_id })
       : Promise.resolve(),
@@ -196,7 +191,28 @@ export async function rectifyOrderItem(orderItemId: string, newQuantity: number,
   if (stockDelta < 0) checkAndNotifyLowStock([item.product_id]).catch(() => {})
 
   revalidatePath('/pedidos')
-  if (deliveryNote) revalidatePath('/albaranes')
+  if (hasNote) revalidatePath('/albaranes')
+}
+
+// Copia un cambio de la línea del pedido al albarán de entrega, si ya lo hay (solo el de entrega: un pedido con
+// devolución tiene además otro). Si falla, devuelve la línea a como estaba y lanza error: así no quedan distintos
+// sin que se sepa. Devuelve si había albarán.
+// shortcut: no es una transacción; si también falla la vuelta atrás pueden diferir (la pantalla muestra error).
+// Una función SQL lo haría de una sola vez.
+async function syncDeliveryNote(
+  sb: any, orderItemId: string, line: { order_id: string; product_id: string },
+  change: Record<string, unknown>, undo: Record<string, unknown>,
+): Promise<boolean> {
+  const notes = await sb.from('delivery_notes').select('id').eq('order_id', line.order_id).eq('type', 'entrega')
+  const noteIds: string[] = (notes.data ?? []).map((n: { id: string }) => n.id)
+  const { error } = !notes.error && noteIds.length > 0
+    ? await sb.from('delivery_note_items').update(change).in('delivery_note_id', noteIds).eq('product_id', line.product_id)
+    : notes
+  if (error) {
+    await sb.from('order_items').update(undo).eq('id', orderItemId)
+    throw new Error('No se pudo actualizar el albarán')
+  }
+  return noteIds.length > 0
 }
 
 // Checklist de preparación: marcar un artículo como listo/cargado.
@@ -208,34 +224,27 @@ export async function setItemPrepared(orderItemId: string, prepared: boolean) {
   revalidatePath('/pedidos')
 }
 
-// Número de lote del producto servido en esa línea de pedido.
-export async function setItemLot(orderItemId: string, lotNumber: string) {
+// Guarda un dato de la línea en el pedido y, si ya hay albarán de entrega, también en él
+async function saveLineField(orderItemId: string, field: 'lot_number' | 'actual_weight', value: string | number | null) {
   const supabase = await createClient()
   const sb = supabase as any
 
-  // Select and update are independent — run in parallel
-  const [{ data: item }, { error }] = await Promise.all([
-    sb.from('order_items').select('order_id, product_id').eq('id', orderItemId).single(),
-    sb.from('order_items').update({ lot_number: lotNumber || null }).eq('id', orderItemId),
-  ])
+  const { data: item, error: readError } = await sb.from('order_items').select(`order_id, product_id, ${field}`).eq('id', orderItemId).single()
+  if (readError) throw new Error(readError.message)
+  const { error } = await sb.from('order_items').update({ [field]: value }).eq('id', orderItemId)
   if (error) throw new Error(error.message)
 
-  let touchedDeliveryNote = false
-  if (item) {
-    const { data: deliveryNote } = await sb.from('delivery_notes').select('id').eq('order_id', item.order_id).maybeSingle()
-    if (deliveryNote) {
-      await sb.from('delivery_note_items')
-        .update({ lot_number: lotNumber || null })
-        .eq('delivery_note_id', deliveryNote.id)
-        .eq('product_id', item.product_id)
-      touchedDeliveryNote = true
-    }
-  }
+  const hasNote = await syncDeliveryNote(sb, orderItemId, item, { [field]: value }, { [field]: item[field] })
 
   revalidatePath('/pedidos')
-  // El lote casi siempre se rellena antes de generar el albarán, así que la
+  // Estos datos casi siempre se rellenan antes de generar el albarán, así que la
   // mayoría de las veces no hace falta revalidar /albaranes también.
-  if (touchedDeliveryNote) revalidatePath('/albaranes')
+  if (hasNote) revalidatePath('/albaranes')
+}
+
+// Número de lote del producto servido en esa línea de pedido.
+export async function setItemLot(orderItemId: string, lotNumber: string) {
+  await saveLineField(orderItemId, 'lot_number', lotNumber || null)
 }
 
 // Peso real de la línea (productos que se piden por unidad — "3 ud" — pero
@@ -243,30 +252,7 @@ export async function setItemLot(orderItemId: string, lotNumber: string) {
 // La nave anota el peso real al preparar el pedido; se ve junto a la
 // cantidad en pedidos y en el albarán, tanto de la nave como del restaurante.
 export async function setItemWeight(orderItemId: string, weight: number | null) {
-  const supabase = await createClient()
-  const sb = supabase as any
-
-  // Select and update are independent — run in parallel
-  const [{ data: item }, { error }] = await Promise.all([
-    sb.from('order_items').select('order_id, product_id').eq('id', orderItemId).single(),
-    sb.from('order_items').update({ actual_weight: weight }).eq('id', orderItemId),
-  ])
-  if (error) throw new Error(error.message)
-
-  let touchedDeliveryNote = false
-  if (item) {
-    const { data: deliveryNote } = await sb.from('delivery_notes').select('id').eq('order_id', item.order_id).maybeSingle()
-    if (deliveryNote) {
-      await sb.from('delivery_note_items')
-        .update({ actual_weight: weight })
-        .eq('delivery_note_id', deliveryNote.id)
-        .eq('product_id', item.product_id)
-      touchedDeliveryNote = true
-    }
-  }
-
-  revalidatePath('/pedidos')
-  if (touchedDeliveryNote) revalidatePath('/albaranes')
+  await saveLineField(orderItemId, 'actual_weight', weight)
 }
 
 // Cancela por completo una línea del pedido (rotura de stock, producto en
@@ -377,8 +363,9 @@ export async function setItemBoxExactUnits(orderItemId: string, exactUnitsPerBox
   const supabase = await createClient()
   const sb = supabase as any
 
-  const { data: item } = await sb.from('order_items').select('*').eq('id', orderItemId).single()
-  if (!item || item.order_mode !== 'cajon') return
+  const { data: item, error: readError } = await sb.from('order_items').select('*').eq('id', orderItemId).single()
+  if (readError) throw new Error(readError.message)
+  if (item.order_mode !== 'cajon') return
 
   const boxCount   = Number(item.box_count   ?? 1)
   const approxPer  = Number(item.box_approximate_units ?? 0)
@@ -393,31 +380,25 @@ export async function setItemBoxExactUnits(orderItemId: string, exactUnitsPerBox
 
   const newTotalPrice = newExactTotal * Number(item.unit_price)
 
-  const [{ error }, { data: deliveryNote }] = await Promise.all([
-    sb.from('order_items').update({
-      box_exact_units: exactUnitsPerBox,
-      rectified_quantity: newExactTotal,
-      total_price: newTotalPrice,
-    }).eq('id', orderItemId),
-    sb.from('delivery_notes').select('id').eq('order_id', item.order_id).maybeSingle(),
-  ])
+  const { error } = await sb.from('order_items').update({
+    box_exact_units: exactUnitsPerBox,
+    rectified_quantity: newExactTotal,
+    total_price: newTotalPrice,
+  }).eq('id', orderItemId)
   if (error) throw new Error(error.message)
 
-  await Promise.all([
-    stockDelta !== 0
-      ? sb.rpc('adjust_nave_stock', { p_product_id: item.product_id, p_delta: stockDelta, p_reason: 'rectificacion', p_order_id: item.order_id })
-      : Promise.resolve(),
-    deliveryNote
-      ? sb.from('delivery_note_items')
-          .update({ delivered_quantity: newExactTotal, total_price: newTotalPrice })
-          .eq('delivery_note_id', deliveryNote.id)
-          .eq('product_id', item.product_id)
-      : Promise.resolve(),
-  ])
+  // Antes de tocar el stock: si el albarán falla, no cambia nada
+  const hasNote = await syncDeliveryNote(sb, orderItemId, item,
+    { delivered_quantity: newExactTotal, total_price: newTotalPrice },
+    { box_exact_units: item.box_exact_units, rectified_quantity: item.rectified_quantity, total_price: item.total_price })
+
+  if (stockDelta !== 0) {
+    await sb.rpc('adjust_nave_stock', { p_product_id: item.product_id, p_delta: stockDelta, p_reason: 'rectificacion', p_order_id: item.order_id })
+  }
   if (stockDelta < 0) checkAndNotifyLowStock([item.product_id]).catch(() => {})
 
   revalidatePath('/pedidos')
-  if (deliveryNote) revalidatePath('/albaranes')
+  if (hasNote) revalidatePath('/albaranes')
 }
 
 export async function deleteDeliveryNote(noteId: string) {
