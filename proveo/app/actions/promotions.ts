@@ -6,7 +6,7 @@ import { revalidatePath } from 'next/cache'
 export async function createProductAndPromote(
   product: { name: string; unit: string; cost_price: number; iva_rate: number; margin: number },
   promo: { label: string; notes: string | null; expiresAt: string | null },
-): Promise<{ id: string; name: string; unit: string }> {
+): Promise<{ product: { id: string; name: string; unit: string }; promoted: boolean; visible: boolean; warning: string | null }> {
   const supabase = await createClient()
   const sb = supabase as any
   const { data: { session } } = await supabase.auth.getSession()
@@ -22,30 +22,46 @@ export async function createProductAndPromote(
     cost_price: product.cost_price,
     margin: product.margin,
     iva_rate: product.iva_rate,
-    is_active: true,
+    // Nace oculto y se activa cuando ya tiene su ficha de stock, igual que en createProduct
+    is_active: false,
     visibility: 'todos',
     pending_review: !(product.cost_price > 0 && product.margin > 0),
   }).select('id, name, unit').single()
 
   if (pErr) throw new Error(pErr.message)
 
-  await sb.from('nave_inventory').insert({ product_id: newProduct.id, current_stock: 0, min_stock: 0 })
-
-  const { error: promoErr } = await sb.from('promotions').insert({
-    product_id: newProduct.id,
-    label: promo.label.trim(),
-    notes: promo.notes?.trim() || null,
-    expires_at: promo.expiresAt || null,
-    created_by: session.user.id,
-  })
-  if (promoErr) throw new Error(promoErr.message)
+  // Sin ficha de stock se podría pedir sin límite: se queda oculto y sin promoción.
+  // Con el producto ya creado no se lanza error, para que no lo creen dos veces: se avisa.
+  let visible = false
+  let promoted = false
+  let warning: string | null = null
+  const stockRow = await sb.from('nave_inventory').insert({ product_id: newProduct.id, current_stock: 0, min_stock: 0 })
+  if (stockRow.error) {
+    warning = 'El producto se ha creado OCULTO y sin promoción porque no se pudo crear su ficha de stock. Pon su cantidad en la pantalla de Stock, hazlo visible en Productos y añádelo aquí a promociones.'
+  } else {
+    const shown = await sb.from('products').update({ is_active: true }).eq('id', newProduct.id)
+    if (shown.error) {
+      warning = 'El producto se ha creado, pero sigue OCULTO y sin promoción. Hazlo visible en Productos y añádelo aquí a promociones.'
+    } else {
+      visible = true
+      const { error: promoErr } = await sb.from('promotions').insert({
+        product_id: newProduct.id,
+        label: promo.label.trim(),
+        notes: promo.notes?.trim() || null,
+        expires_at: promo.expiresAt || null,
+        created_by: session.user.id,
+      })
+      if (promoErr) warning = 'El producto se ha creado, pero no se ha añadido a promociones. Añádelo con «Añadir producto existente a promoción».'
+      else promoted = true
+    }
+  }
 
   revalidatePath('/promociones')
   revalidatePath('/catalogo')
   revalidatePath('/admin/productos')
   revalidatePath('/inventario')
 
-  return newProduct
+  return { product: newProduct, promoted, visible, warning }
 }
 
 export async function upsertPromotion(

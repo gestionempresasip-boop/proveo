@@ -118,6 +118,7 @@ export function PromocionesNaveManager({
   const [expires2, setExpires2]   = useState('')
   const [saving2, setSaving2]     = useState(false)
   const [error2, setError2]       = useState<string | null>(null)
+  const [warning2, setWarning2]   = useState<string | null>(null) // creado, pero con algo pendiente
 
   // Precio calculado en vivo para el formulario de creación
   const costNum   = parseFloat(newCost.replace(',', '.')) || 0
@@ -180,7 +181,7 @@ export function PromocionesNaveManager({
 
   async function handleCreateAndPromote() {
     if (!newName.trim() || !newCost || !newMargin || !label2.trim()) return
-    setSaving2(true); setError2(null)
+    setSaving2(true); setError2(null); setWarning2(null)
     try {
       const result = await createProductAndPromote(
         {
@@ -192,19 +193,25 @@ export function PromocionesNaveManager({
         },
         { label: label2.trim(), notes: notes2 || null, expiresAt: expires2 || null },
       )
-      setPromos(prev => [{
-        id: crypto.randomUUID(),
-        product_id: result.id,
-        label: label2.trim(),
-        notes: notes2 || null,
-        expires_at: expires2 || null,
-        created_at: new Date().toISOString(),
-        products: result,
-      }, ...prev])
-      // El producto nuevo ya está en promoción, no aparece en available
+      if (result.promoted) {
+        // El producto nuevo ya está en promoción, no aparece en available
+        setPromos(prev => [{
+          id: crypto.randomUUID(),
+          product_id: result.product.id,
+          label: label2.trim(),
+          notes: notes2 || null,
+          expires_at: expires2 || null,
+          created_at: new Date().toISOString(),
+          products: result.product,
+        }, ...prev])
+      } else if (result.visible) {
+        setAvailable(prev => [...prev, result.product].sort((a, b) => a.name.localeCompare(b.name, 'es')))
+      }
       setNewName(''); setNewUnit('kg'); setNewCost(''); setNewIva(0.10); setNewMargin('')
       setLabel2(''); setNotes2(''); setExpires2('')
-      setShowCreate(false)
+      // Si queda algo pendiente, el formulario sigue abierto para que se lea el aviso
+      if (result.warning) setWarning2(result.warning)
+      else setShowCreate(false)
     } catch (e: unknown) {
       setError2((e instanceof Error ? e.message : null) ?? 'Error al crear el producto.')
     } finally {
@@ -456,6 +463,10 @@ export function PromocionesNaveManager({
 
               {error2 && (
                 <p className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error2}</p>
+              )}
+
+              {warning2 && (
+                <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">{warning2}</p>
               )}
 
               <button
