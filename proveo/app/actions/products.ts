@@ -61,7 +61,8 @@ export async function createProduct(formData: FormData) {
     cost_price: cost_price || null,
     margin: margin || null,
     iva_rate,
-    is_active: true,
+    // Nace oculto y se activa cuando ya tiene su ficha de stock (más abajo)
+    is_active: false,
     visibility: 'todos',
     pending_review: !(cost_price > 0 && margin > 0),
     allows_box_order,
@@ -70,22 +71,29 @@ export async function createProduct(formData: FormData) {
   }).select().single()
 
   if (error) throw new Error(error.message)
-  let warning: string | null = null
+  const warnings: string[] = []
   if (product) {
-    await syncProductCategories(sb, product.id, category_ids)
     // Sin esta fila, el catálogo trata al producto como "sin límite de
     // stock" (en vez de "0 en stock") y deja pedirlo antes de que la nave
     // lo reponga. Arranca siempre en 0 hasta que se indique stock real.
-    await sb.from('nave_inventory').insert({ product_id: product.id, current_stock: 0, min_stock: 0 })
+    // Si no se puede crear, el producto se queda oculto y se avisa.
+    const stockRow = await sb.from('nave_inventory').insert({ product_id: product.id, current_stock: 0, min_stock: 0 })
+    if (stockRow.error) {
+      warnings.push('El producto se ha creado OCULTO porque no se pudo crear su ficha de stock. Pon su cantidad en la pantalla de Stock y después hazlo visible.')
+    } else {
+      const shown = await sb.from('products').update({ is_active: true }).eq('id', product.id)
+      if (shown.error) warnings.push('El producto se ha creado, pero sigue OCULTO. Hazlo visible desde la lista.')
+    }
+    await syncProductCategories(sb, product.id, category_ids)
     const tanda = readTandaFields(formData)
     if (tanda && Object.values(tanda).some(v => v != null)) {
       // El producto ya está creado: si falla la tanda se avisa sin lanzar error, para que no lo creen dos veces
       try { await saveInternalNotes(sb, product.id, '', tanda) }
-      catch { warning = 'El producto se ha creado, pero no se ha guardado la tanda. Ábrelo desde la lista y vuelve a escribirla.' }
+      catch { warnings.push('No se ha guardado la tanda del producto. Ábrelo desde la lista y vuelve a escribirla.') }
     }
   }
   revalidatePath('/admin/productos')
-  return { warning }
+  return { warning: warnings.length > 0 ? warnings.join(' ') : null }
 }
 
 // Datos de la tanda que trae el formulario: cada campo solo llega si existe su columna en la base de datos

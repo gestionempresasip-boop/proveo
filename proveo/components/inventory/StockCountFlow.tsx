@@ -125,29 +125,38 @@ export function StockCountFlow({ rows, categories, onClose, onApplied }: {
 
   // El stock del sistema ha cambiado desde que se contó (un pedido, una entrada…): aplicar lo contado lo desharía
   const movedSinceCount = (row: InventoryRow) => base[row.product_id] !== undefined && base[row.product_id] !== stockOf(row)
-  const movedCount = diffs.filter(d => d.delta !== 0 && movedSinceCount(d.row)).length
+  const movedCount = diffs.filter(d => movedSinceCount(d.row)).length
+  // En la revisión salen los que tienen diferencia y los que se han movido (aunque ahora coincidan)
+  const toReview = diffs.filter(d => d.delta !== 0 || movedSinceCount(d.row))
 
   function confirmApply() {
     setError(null)
     startTransition(async () => {
       try {
-        // Si el stock se ha movido respecto a lo que se está viendo, no se aplica: se enseña y se pide confirmar otra vez
-        const stock = await readCountStock()
-        setFresh(stock); setUnread(false)
-        if (diffs.some(d => (stock[d.row.product_id] ?? Number(d.row.current_stock)) !== d.system)) {
-          setError('El stock ha cambiado mientras revisabas. Mira las diferencias actualizadas y, si están bien, vuelve a pulsar «Confirmar y aplicar».')
+        // Se manda lo que el sistema tenía al contar: si ya no es lo mismo, ese producto no se aplica
+        const res = await applyStockCount(diffs.map(d => ({ productId: d.row.product_id, countedQty: d.counted, expectedQty: base[d.row.product_id] ?? d.system })))
+        setAppliedCount(n => n + res.applied)
+        if (res.moved === 0 && res.failed === 0) {
+          writeDraft(null)
+          setStep('done')
+          onApplied()
           return
         }
-        const { applied } = await applyStockCount(diffs.map(d => ({ productId: d.row.product_id, countedQty: d.counted })))
-        setAppliedCount(applied)
-        writeDraft(null)
-        setStep('done')
-        onApplied()
+        // Lo ya guardado sale del recuento: repetirlo más tarde desharía los pedidos que entren después
+        const pendingOnly = <T,>(prev: Record<string, T>) => Object.fromEntries(Object.entries(prev).filter(([id]) => !res.done.includes(id)))
+        setCounts(pendingOnly); setBase(pendingOnly)
+        await refreshStock()
+        if (res.applied > 0) onApplied()
+        setError([
+          res.applied > 0 ? `Guardado${res.applied !== 1 ? 's' : ''} ${res.applied} producto${res.applied !== 1 ? 's' : ''}.` : '',
+          res.moved > 0 ? `${res.moved} sin aplicar porque su stock ha cambiado: míralo${res.moved !== 1 ? 's' : ''} en la lista.` : '',
+          res.failed > 0 ? `${res.failed} sin guardar por un fallo: vuelve a intentarlo y, si se repite, pon la cantidad desde la pantalla de Stock.` : '',
+        ].filter(Boolean).join(' '))
       } catch {
         await refreshStock() // puede haberse guardado una parte: se enseña lo que queda
         setError(typeof navigator !== 'undefined' && !navigator.onLine
-          ? 'Sin conexión: el recuento NO se ha aplicado todavía. Tus cantidades siguen guardadas en esta tablet; cuando tengas internet, vuelve a pulsar «Confirmar y aplicar».'
-          : 'No se pudo aplicar el recuento completo (puede que solo se haya guardado una parte). Tus cantidades siguen guardadas en esta tablet; vuelve a pulsar «Confirmar y aplicar».')
+          ? 'Sin conexión: no se ha podido confirmar el recuento. Tus cantidades siguen guardadas en esta tablet; cuando tengas internet, vuelve a pulsar «Confirmar y aplicar».'
+          : 'No se pudo confirmar el recuento (puede que se haya guardado una parte). Tus cantidades siguen guardadas en esta tablet; vuelve a pulsar «Confirmar y aplicar».')
       }
     })
   }
@@ -261,22 +270,28 @@ export function StockCountFlow({ rows, categories, onClose, onApplied }: {
             )}
             {movedCount > 0 && (
               <p className="mx-6 mt-4 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
-                El stock de {movedCount} producto{movedCount !== 1 ? 's' : ''} ha cambiado desde que se contó. Cuéntalo{movedCount !== 1 ? 's' : ''} otra vez antes de confirmar.
+                El stock de {movedCount} producto{movedCount !== 1 ? 's' : ''} ha cambiado desde que se contó y no se aplicará{movedCount !== 1 ? 'n' : ''} hasta que lo{movedCount !== 1 ? 's' : ''} vuelvas a mirar. Si hay otra cantidad, corrígela en «Seguir contando»; si es la misma, confírmalo en cada producto.
               </p>
             )}
             <div className="max-h-[26rem] overflow-y-auto divide-y divide-gray-50">
               {diffs.length === 0 ? (
                 <p className="text-center py-10 text-gray-600 text-sm">Ningún valor válido para aplicar</p>
-              ) : diffs.every(d => d.delta === 0) ? (
+              ) : toReview.length === 0 ? (
                 <p className="text-center py-10 text-gray-600 text-sm">Todo coincide con el sistema — nada que ajustar</p>
               ) : (
-                diffs.filter(d => d.delta !== 0).map(d => (
+                toReview.map(d => (
                   <div key={d.row.product_id} className="flex items-center justify-between gap-3 px-6 py-3">
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-black truncate">{d.row.product_name}</p>
                       <p className="text-xs text-gray-600">Sistema: {d.system} {d.row.product_unit} · Contado: {d.counted} {d.row.product_unit}</p>
                       {movedSinceCount(d.row) && (
-                        <p className="text-xs font-medium text-amber-800">Al contarlo, el sistema tenía {base[d.row.product_id]} {d.row.product_unit}</p>
+                        <>
+                          <p className="text-xs font-medium text-amber-800">Al contarlo, el sistema tenía {base[d.row.product_id]} {d.row.product_unit}</p>
+                          <button type="button" onClick={() => setBase(prev => ({ ...prev, [d.row.product_id]: d.system }))}
+                            className="mt-1 text-xs font-semibold text-amber-900 border border-amber-300 bg-amber-50 rounded-lg px-2.5 py-1.5 pointer-coarse:py-3">
+                            He vuelto a mirar: hay {d.counted} {d.row.product_unit}
+                          </button>
+                        </>
                       )}
                     </div>
                     <span className={`text-sm font-semibold shrink-0 ${d.delta > 0 ? 'text-green-600' : 'text-red-500'}`}>
@@ -293,7 +308,7 @@ export function StockCountFlow({ rows, categories, onClose, onApplied }: {
               </button>
               <button
                 onClick={confirmApply}
-                disabled={pending || diffs.filter(d => d.delta !== 0).length === 0}
+                disabled={pending || !diffs.some(d => !movedSinceCount(d.row))}
                 className="flex items-center gap-2 bg-[#A8793A] text-white font-semibold px-5 py-2.5 rounded-xl hover:bg-[#8C6430] disabled:opacity-40 transition-colors"
               >
                 {pending ? 'Un momento...' : 'Confirmar y aplicar'} <Check className="w-4 h-4" />

@@ -21,39 +21,47 @@ export async function readCountStock(): Promise<Record<string, number>> {
 // Aplica un recuento físico: para cada producto contado, ajusta el stock a
 // la cantidad real contada (vía adjust_nave_stock, para que quede en el
 // historial de movimientos con motivo 'recuento' y no como "ajuste_manual"
-// genérico). Se relee el stock actual justo antes de aplicar — si alguien
-// más lo cambió entre que se abrió el recuento y se confirmó (un pedido,
-// por ejemplo), el delta se calcula sobre el valor real más reciente, no
-// sobre uno ya desfasado.
-export async function applyStockCount(entries: { productId: string; countedQty: number }[]) {
+// genérico). Solo se aplica un producto si el sistema sigue teniendo lo mismo
+// que tenía al contarlo (expectedQty). Si se ha movido (un pedido, por
+// ejemplo), no se toca: aplicar lo contado desharía ese movimiento. Se ajusta
+// con la diferencia (contado − esperado), así un movimiento que entre en ese
+// mismo instante se conserva.
+export async function applyStockCount(entries: { productId: string; countedQty: number; expectedQty: number }[]) {
   await assertUnlocked('stock')
-  if (entries.length === 0) return { applied: 0 }
+  // done: ya están como se contaron; la tablet los quita del recuento para no repetirlos nunca
+  const done: string[] = []
+  if (entries.length === 0) return { applied: 0, done, moved: 0, failed: 0 }
   const supabase = await createClient()
   const sb = supabase as any
 
-  const ids = entries.map(e => e.productId)
-  const { data: current, error: readError } = await sb.from('nave_inventory').select('product_id, current_stock').in('product_id', ids)
-  // Sin el stock actual no se puede calcular la diferencia: se tomaría como 0 y lo contado se sumaría encima
-  if (readError) throw new Error('No se pudo leer el stock actual: el recuento no se ha aplicado.')
-  const currentById = new Map<string, number>((current ?? []).map((r: any) => [r.product_id, Number(r.current_stock)]))
+  // Sin el stock actual no se puede comprobar nada: si la lectura falla, aquí se corta y no se aplica
+  const current = await readCountStock()
 
-  const toApply = entries
-    .map(e => ({ productId: e.productId, delta: e.countedQty - (currentById.get(e.productId) ?? 0) }))
-    .filter(e => e.delta !== 0)
+  let moved = 0
+  let failed = 0
+  const toApply: { productId: string; delta: number }[] = []
+  for (const e of entries) {
+    const now = current[e.productId] ?? 0
+    if (now !== e.expectedQty) moved++
+    else if (e.countedQty === now) done.push(e.productId)
+    // Sin ficha de stock no hay dónde guardarlo: se queda en el recuento en vez de darlo por aplicado
+    else if (!(e.productId in current)) failed++
+    else toApply.push({ productId: e.productId, delta: e.countedQty - e.expectedQty })
+  }
 
-  const results: { error: unknown }[] = await Promise.all(
-    toApply.map(e => sb.rpc('adjust_nave_stock', { p_product_id: e.productId, p_delta: e.delta, p_reason: 'recuento' }))
+  const results: boolean[] = await Promise.all(
+    toApply.map(async e => {
+      try { return !(await sb.rpc('adjust_nave_stock', { p_product_id: e.productId, p_delta: e.delta, p_reason: 'recuento' })).error }
+      catch { return false }
+    })
   )
-  const saved = toApply.filter((_, i) => !results[i].error)
+  const saved = toApply.filter((_, i) => results[i])
+  done.push(...saved.map(e => e.productId))
+  failed += toApply.length - saved.length
 
   const decreased = saved.filter(e => e.delta < 0).map(e => e.productId)
   if (decreased.length > 0) checkAndNotifyLowStock(decreased).catch(() => {})
 
   revalidatePath('/inventario')
-  // Si falla alguno hay que avisar, para que la tablet conserve el recuento. Repetirlo es seguro: la diferencia
-  // se vuelve a calcular sobre el stock actual, así que lo que ya se guardó no se aplica dos veces.
-  if (saved.length < toApply.length) {
-    throw new Error(`No se pudieron guardar ${toApply.length - saved.length} de ${toApply.length} productos del recuento.`)
-  }
-  return { applied: toApply.length }
+  return { applied: saved.length, done, moved, failed }
 }
