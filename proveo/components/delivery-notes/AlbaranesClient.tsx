@@ -12,6 +12,7 @@ type Note = {
   note_number: number
   delivered_at: string
   type?: 'entrega' | 'devolucion'
+  matches?: string[] // líneas que coinciden al buscar por producto
   delivery_note_items?: { delivered_quantity: number; unit_price: number; return_reason: string | null }[]
   orders: {
     order_number: number
@@ -90,8 +91,9 @@ function NoteRow({ note, isNave, onDeleted }: { note: Note; isNave: boolean; onD
             Pedido #{note.orders?.order_number}
             {isNave && note.orders?.organizations?.name ? ` · ${note.orders.organizations.name}` : ''}
             {' · '}
-            {new Date(note.delivered_at).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' })}
+            {new Date(note.delivered_at).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', ...(note.matches ? { year: 'numeric' } : {}) })}
           </p>
+          {note.matches?.map((line, i) => <p key={i} className="text-xs font-medium text-[#1E2B28] mt-0.5">{line}</p>)}
         </div>
         {isNave && (
           <p className={cn('font-bold text-sm shrink-0', isReturn ? 'text-amber-700' : 'text-[#1E2B28]')}>
@@ -238,7 +240,7 @@ function PrintRange({ notes, restaurants, isNave }: { notes: Note[]; restaurants
   )
 }
 
-export function AlbaranesClient({ notes: initialNotes, isNave }: { notes: Note[]; isNave: boolean }) {
+export function AlbaranesClient({ notes: initialNotes, isNave, printable = true }: { notes: Note[]; isNave: boolean; printable?: boolean }) {
   const [notes, setNotes] = useState<Note[]>(initialNotes)
   const [search, setSearch] = useState('')
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('todos')
@@ -302,7 +304,8 @@ export function AlbaranesClient({ notes: initialNotes, isNave }: { notes: Note[]
 
   return (
     <div className="space-y-4">
-      <PrintRange notes={notes} restaurants={restaurants} isNave={isNave} />
+      {/* Imprimir por fechas no filtra por producto: no se ofrece sobre los resultados de una búsqueda */}
+      {printable && <PrintRange notes={notes} restaurants={restaurants} isNave={isNave} />}
 
       <div className="relative">
         <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-600 pointer-events-none" />
