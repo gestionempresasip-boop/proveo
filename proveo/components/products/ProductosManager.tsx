@@ -352,6 +352,19 @@ function splitHours(hours: number) {
   const total = Math.round(hours * 60)
   return total > 0 ? { h: String(Math.floor(total / 60)), m: String(total % 60).padStart(2, '0') } : { h: '', m: '' }
 }
+// Minutos que se quieren decir con lo escrito tras la coma o el punto: dos cifras son minutos (1,30 → 30 min);
+// con una sola, de 1 a 4 son decenas (1,3 → 30 min) y de 5 a 9 son décimas de hora (1,5 → media hora = 30 min)
+function minutesAfterComma(digits: string) {
+  if (digits.length !== 1) return toNum(digits)
+  const d = toNum(digits)
+  return d < 5 ? d * 10 : d * 6
+}
+// Total de minutos de las dos casillas. Mientras en la de horas haya «1,5», manda eso y la de minutos no cuenta
+function timeMinutes(h: string, m: string) {
+  const comma = h.match(/^(\d*),(\d*)$/)
+  if (!comma) return toNum(h) * 60 + toNum(m)
+  return toNum(comma[1]) * 60 + (comma[2] ? minutesAfterComma(comma[2]) : toNum(m))
+}
 function timeText(hours: number) {
   const total = Math.round(hours * 60), h = Math.floor(total / 60), m = total % 60
   return [h > 0 ? h + ' h' : '', m > 0 || h === 0 ? m + ' min' : ''].filter(Boolean).join(' ')
@@ -428,12 +441,9 @@ function PricingCalculator({
   // la lista guardada no cuenta en los cálculos (quedaría oculta y bloqueándolos), pero se conserva al guardar.
   const packsAllowed = !!unit && !['kg', 'g', 'l', 'ml'].includes(unit) && kgPerUnit(unit) == null
   const packs = packsAllowed ? savedPacks : []
-  // Envase por unidad escrito a mano (o guardado así): se vuelve a él cuando se quita lo que lo estaba calculando
-  const [envManual, setEnvManual] = useState(() => {
-    const fromBox = toNum(String(initDetail?.envN ?? '')) > 0 && toNum(String(initDetail?.envEach ?? '')) > 0
-    const fromPacks = packAverageCost(packs) === Number(initEnvase)
-    return !fromBox && !fromPacks && initEnvase ? String(initEnvase) : ''
-  })
+  // Envase por unidad al que se vuelve cuando a un cálculo le falta un dato: el guardado o el último escrito a mano
+  // (vacío si no había ninguno). Así no queda puesto un resultado a medio teclear.
+  const [envBefore, setEnvBefore] = useState(initEnvase ? String(initEnvase) : '')
   const [assume, setAssume] = useState<PricingAssumptions>(loadAssumptions)
   const [showAssume, setShowAssume] = useState(false)
   const [openReco, setOpenReco] = useState(false)
@@ -464,14 +474,14 @@ function PricingCalculator({
     let envase = p.envase ?? p.packEnvase
     if (envase === undefined && (nn !== '' || ee !== '')) {
       // Envase por unidad = (envases × lo que cuesta cada uno) ÷ unidades que salen. Solo con los tres datos;
-      // si falta alguno se vuelve al de antes y, si no se conoce, se deja como está: nunca se borra solo.
+      // si falta alguno se vuelve al de la lista de tamaños o al de antes.
       const average = packAverageCost(packs)
       envase = toNum(nn) > 0 && toNum(ee) > 0 && u > 0
         ? String(round4((toNum(nn) * toNum(ee)) / u))
-        : average != null ? String(average) : envManual || undefined
+        : average != null ? String(average) : envBefore
     }
     if (envase !== undefined) setEnvaseCost(envase)
-    if (p.envase !== undefined) setEnvManual(p.envase)
+    if (p.envase !== undefined) setEnvBefore(p.envase)
     const e = toNum(envase ?? envaseCost)
     setEnvN(nn); setEnvEach(ee)
     if (p.cost !== undefined) setBatchCost(p.cost)
@@ -483,20 +493,26 @@ function PricingCalculator({
   }
   function setLaborTime(h: string, m: string) {
     freezePrice(); setTouched(true); setTime({ h, m })
-    const total = toNum(h) * 60 + toNum(m)
+    const total = timeMinutes(h, m)
     setLaborHours(total > 0 ? String(round4(total / 60)) : '')
   }
-  // En la casilla de horas se puede escribir «1:30» seguido: lo que va tras los dos puntos pasa a los minutos
+  // En la casilla de horas se puede escribir todo seguido. Con «1:30» o «1h30», lo que va detrás pasa a los minutos.
+  // Con coma o punto («1,5», «1,30») se deja terminar de escribir y se reparte en las dos casillas al salir.
   function typeHours(raw: string) {
-    const parts = raw.match(/^(\d*)\s*[:.,hH]\s*(\d*)/)
-    if (!parts) { setLaborTime(raw.replace(/\D/g, ''), time.m); return }
-    setLaborTime(parts[1], parts[2] ? parts[2].slice(0, 3) : time.m)
-    minutesRef.current?.focus()
-    if (!parts[2]) minutesRef.current?.select()
+    const jump = raw.match(/^(\d*)\s*[:hH]\s*(\d*)/)
+    if (jump) {
+      setLaborTime(jump[1], jump[2] ? jump[2].slice(0, 3) : time.m)
+      minutesRef.current?.focus()
+      if (!jump[2]) minutesRef.current?.select()
+      return
+    }
+    const comma = raw.match(/^(\d*)\s*[.,]\s*(\d*)/)
+    setLaborTime(comma ? `${comma[1]},${comma[2].slice(0, 2)}` : raw.replace(/\D/g, ''), time.m)
   }
-  // Al salir de los minutos: 90 pasa a 1 h 30 y 5 se ve como 05 (el tiempo no cambia)
-  function tidyMinutes() {
-    if (time.m !== '') setTime(splitHours((toNum(time.h) * 60 + toNum(time.m)) / 60))
+  // Al salir de una casilla: 1,5 pasa a 1 : 30, 90 minutos a 1 : 30 y 5 se ve como 05 (el tiempo no cambia)
+  // Se parte del valor más reciente: al saltar de casilla, esta salida ocurre antes de que la pantalla se actualice.
+  function tidyTime() {
+    setTime(t => (t.m !== '' || t.h.includes(',') ? splitHours(timeMinutes(t.h, t.m) / 60) : t))
   }
   const perUnitFromBatch = toNum(batchCost) > 0 && toNum(batchUnits) > 0 ? toNum(batchCost) / toNum(batchUnits) : null
   const envTotal = toNum(envN) * toNum(envEach)
@@ -544,8 +560,8 @@ function PricingCalculator({
     }
     const average = packAverageCost(next)
     if (average != null) patch.packEnvase = String(average)
-    // Se ha quitado un precio que estaba calculando el envase: se vuelve al escrito antes, si lo había
-    else if (packsEnvase != null && envManual && toNum(envaseCost) === packsEnvase) patch.packEnvase = envManual
+    // Se ha quitado un precio que estaba calculando el envase: se vuelve al de antes
+    else if (packsEnvase != null && toNum(envaseCost) === packsEnvase) patch.packEnvase = envBefore
     if (patch.units !== undefined || patch.packEnvase !== undefined) applyBatch(patch)
   }
   // Cualquier cambio en ingredientes / total producido / contenido del envase: recalcula coste total y unidades
@@ -685,10 +701,10 @@ function PricingCalculator({
           <div>
             <label className="text-[11px] text-gray-700 font-medium block mb-0.5">Tiempo de trabajo (horas : minutos)</label>
             <div className="flex items-center gap-1.5">
-              <input type="text" inputMode="numeric" value={time.h} onChange={e => typeHours(e.target.value)} onFocus={e => e.target.select()}
+              <input type="text" inputMode="decimal" value={time.h} onChange={e => typeHours(e.target.value)} onFocus={e => e.target.select()} onBlur={tidyTime}
                 placeholder="h" aria-label="Horas de trabajo" className={`${small} min-w-0 text-center`} />
               <span className="text-sm font-semibold text-gray-700">:</span>
-              <input ref={minutesRef} type="text" inputMode="numeric" value={time.m} onFocus={e => e.target.select()} onBlur={tidyMinutes}
+              <input ref={minutesRef} type="text" inputMode="numeric" value={time.m} onFocus={e => e.target.select()} onBlur={tidyTime}
                 onChange={e => setLaborTime(time.h, e.target.value.replace(/\D/g, '').slice(0, 3))}
                 placeholder="min" aria-label="Minutos de trabajo" className={`${small} min-w-0 text-center`} />
             </div>

@@ -4,6 +4,19 @@ import { createClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
 import { checkAndNotifyLowStock } from '@/lib/notifications/lowStock'
 import { assertUnlocked } from '@/lib/gateGuard'
+import { fetchAll } from '@/lib/fetchAll'
+
+// Stock que tiene el sistema ahora mismo, para la revisión del recuento (solo lee). La pantalla del recuento puede
+// llevar rato abierta y mientras tanto entrar un pedido. Se lee la tabla entera por tramos: una lista con cientos
+// de productos no cabe en la dirección de la consulta.
+export async function readCountStock(): Promise<Record<string, number>> {
+  await assertUnlocked('stock')
+  const supabase = await createClient()
+  const sb = supabase as any
+  const rows = await fetchAll<{ product_id: string; current_stock: number }>((from, to) =>
+    sb.from('nave_inventory').select('product_id, current_stock').order('product_id').range(from, to))
+  return Object.fromEntries(rows.map(r => [r.product_id, Number(r.current_stock)]))
+}
 
 // Aplica un recuento físico: para cada producto contado, ajusta el stock a
 // la cantidad real contada (vía adjust_nave_stock, para que quede en el
